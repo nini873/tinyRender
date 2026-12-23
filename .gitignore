@@ -1,0 +1,18 @@
+# Visual Studio build artifacts
+.vs/
+x64/
+Win32/
+Debug/
+Release/
+learn02/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+!obj/*.obj
+
+# Exclude unrelated documents / temporary files
+*.docx
+*.pdf
+~$*

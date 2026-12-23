@@ -1,0 +1,217 @@
+#include <vector>
+#include <cmath>
+#include <limits>
+#include <algorithm>
+#include <tuple>
+#include "our_gl.h"
+#include "tgaimage.h"   //tga画图库
+#include "model.h"      //模型类，主要实现模型的读取
+#include "geometry.h"   //几何库，主要定义了Vec2和Vec3类型
+#define M_PI 3.14159265358979323846  
+using namespace std;
+//定义颜色
+const TGAColor white = TGAColor(255, 255, 255, 255);
+const TGAColor red = TGAColor(255, 0, 0, 255);
+Model* model = NULL;
+//定义宽度高度
+const int width = 8000;
+const int height = 8000;
+
+extern mat<4, 4> ModelView, Viewport, Perspective; /* 全局MVP与视口变换矩阵 */
+extern std::vector<double> zbuffer;
+struct DepthShader:IShader
+{
+    const Model& model;
+    DepthShader(const Model& m) : model(m) {}
+
+    // 顶点阶段：只把顶点变到当前视角（光源视角）的裁剪空间
+    virtual Vec4f vertex(const int face, const int vert) {
+        return Perspective * ModelView * model.vert(face, vert);
+    }
+
+    // 片元阶段：our_gl.cpp 的 rasterize 内部已经自动帮你写全局 zbuffer 了
+    virtual std::pair<bool, TGAColor> fragment(const Vec3f bar) const {
+        return { false, white };
+    }
+};
+struct  PhongShader:IShader
+{
+    const Model &model;
+    TGAColor color = {};
+    Vec3f tri[3];
+    //Vec3f l;//光线方向
+    Vec3f normal[3];//用来存储每个顶点的法向量
+    Vec4f l;                   /* 观察空间下的光线方向 (w=0) */
+    Vec2f varying_uv[3];       /* 暂存三角形三个顶点的UV纹理坐标 */
+    mat<4, 4> ModelView_inv_t; /* 预计算ModelView的逆转置矩阵，避免逐像素重复求逆 */
+    mat<4, 4> M_shadow;        /* 预计算：从当前相机观察空间 -> 光源屏幕与深度空间的变换矩阵 */
+    const std::vector<double>& shadowbuffer; /* 第一趟生成的光源深度缓冲引用 */
+
+    PhongShader(const Vec3f light, const Model& m, const mat<4, 4>& m_light, const std::vector<double>& sb)
+        : model(m), shadowbuffer(sb) {
+        l = normalized(ModelView * Vec4f(light.x, light.y, light.z, 0.f)); // 光线变换到观察空间
+        ModelView_inv_t = ModelView.invert_transpose();
+        M_shadow = m_light * ModelView.invert(); // 预计算好相机空间到光源屏幕空间的矩阵
+    }
+    virtual Vec4f vertex(const int face, const int vert) {//对每一个顶点进行操作
+       Vec4f n = model.normal(face, vert);//获取当前顶点的法向量 (Vec4f, w=0)
+       normal[vert] = normalized((ModelView_inv_t * n).xyz());//变换到观察空间并存为Vec3f
+       varying_uv[vert] = model.uv(face, vert);//获取当前顶点的Uv坐标
+       Vec4f gl_Position = ModelView * model.vert(face, vert);
+       tri[vert] = gl_Position.xyz(); // 保存观察空间下的三维顶点坐标，供fragment构建TBN使用
+       return Perspective * gl_Position;
+    }
+    virtual std::pair<bool, TGAColor> fragment(const Vec3f bar)const { 
+        TGAColor gl_FragColor = { 255, 255, 255, 255 };//自定义纯白的颜色固定值
+        //Vec3f n = normalized(cross((tri[1] - tri[0]), (tri[2] - tri[1])));//逐个计算三角形面片的法线
+        //当前的像素的相机视角三维坐标
+        Vec3f p_eye = tri[0] * bar.x + tri[1] * bar.y + tri[2] * bar.z;
+        Vec4f sb_p = M_shadow * Vec4f(p_eye.x, p_eye.y, p_eye.z, 1.f);//将视角转换到光源空间下的位置
+        sb_p = sb_p / sb_p.w;
+        // 1. 两条三维空间边 (Vec3f) 和两条 UV 边 (Vec2f)
+        Vec3f e1 = tri[1] - tri[0];
+        Vec3f e2 = tri[2] - tri[0];
+        Vec2f duv1 = varying_uv[1] - varying_uv[0];
+        Vec2f duv2 = varying_uv[2] - varying_uv[0];
+
+        // 2. 构建 3x2 空间边矩阵 E（第0列是e1，第1列是e2）
+        mat<3, 2> E = { {   {e1.x,e2.x},
+                            {e1.y,e2.y},
+                            {e1.z,e2.z},} };
+        // 3. 构建 2x2 UV边矩阵 U（第0列是duv1，第1列是duv2）
+        mat<2, 2> U = { {{duv1.x, duv2.x},
+                         {duv1.y, duv2.y}} };
+       
+        // 4. 空间边矩阵 * UV边矩阵的逆 -> 得到 3x2 的 [T, B] 矩阵
+        mat<3, 2> TB = E * U.invert();
+
+        // 从第 0 列取出切向量 T，从第 1 列取出副切向量 B（注意 B 取负号抵消之前读取 vt 时的 1 - uv.y 翻转）
+        Vec3f T = normalized(Vec3f(static_cast<float>(TB[0][0]), static_cast<float>(TB[1][0]), static_cast<float>(TB[2][0])));
+        Vec3f B = normalized(Vec3f(static_cast<float>(-TB[0][1]), static_cast<float>(-TB[1][1]), static_cast<float>(-TB[2][1])));
+
+        //来插值计算世界坐标下的顶点法向量
+        Vec3f tn = normalized(normal[0] * bar.x + normal[1] * bar.y + normal[2] * bar.z); // 用重心坐标的三个分量分别加权三个顶点法线
+        // （可选：施密特正交化，让 T 和插值法线 tn 严格垂直）
+        T = normalized(T - tn * (T * tn));
+
+        // 5. 把 T、B、tn 竖着作为 3 列，构建 4x4 的 TBN 切空间基矩阵
+        mat<4, 4> TBN = { {{T.x, B.x, tn.x, 0},
+                   {T.y, B.y, tn.y, 0},
+                   {T.z, B.z, tn.z, 0},
+                   {0,   0,   0,    1}} };
+
+        Vec2f uv = varying_uv[0] * bar.x + varying_uv[1] * bar.y + varying_uv[2] * bar.z;
+        //直接采样世界法线贴图的方法
+        //Vec4f n = normalized(ModelView_inv_t * model.normal(uv));
+        //采样切线空间法线贴图
+        //然后使用TBN坐标基进行变换
+        Vec4f n = normalized( TBN*model.normal(uv));
+        gl_FragColor = model.diff(uv);
+        Vec4f r = normalized(n * (n * l) * 2.f - l);                 // 反射光线方向
+        double ambient = 0.4;//环境光反射率
+        double diff = std::max(0.0, static_cast<double>(n * l));//漫反射反射率
+        double spec = pow(max(static_cast<double>(r.z),0.0), 65)*model.spec(uv);//高光是反射向量点乘视线方向
+        //一般规定v=(0.0.1)是视线方向   r*v=r.z;
+        int sx = static_cast<int>(sb_p.x);
+        int sy = static_cast<int>(sb_p.y);
+        double shadow = 1.0;
+        if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+            if (shadowbuffer[sx + sy * width] > sb_p.z + 0.03) {
+                shadow = 0.1; // 处于阴影中，保留少量直射光或仅留环境光
+            }
+        }
+        for (int channel : {0, 1, 2}) {
+            gl_FragColor.raw[channel] = static_cast<unsigned char>(std::min(255.0,
+                gl_FragColor.raw[channel] * (ambient + 0.65 * diff * shadow) + 255.0 * spec
+            ));
+        }
+        return { false, gl_FragColor };
+    }
+    
+};
+int main(int argc, char** argv) {
+    // 支持同时加载多个模型（角色模型 + 底板 floor.obj）
+    std::vector<Model*> models;
+    if (argc >= 2) {
+        for (int m = 1; m < argc; m++) {
+            models.push_back(new Model(argv[m]));
+        }
+    }
+    else {
+        models.push_back(new Model("obj/diablo3_pose.obj"));
+        models.push_back(new Model("obj/floor.obj"));
+    }
+
+    const Vec3f eye(-1.1f, 0.9f, 2.7f); // 稍微抬高并拉远相机，完整拍到整块底板与投射阴影
+    const Vec3f center(0.f, -0.2f, 0.f); // 相机注视点略微下移使角色与整块底板完整居中
+    const Vec3f up(0, 1, 0);     // 相机上方向
+    const Vec3f light(1, 1, 1);   // 光源位置（也是平行光方向）
+
+    // ================= Pass 1：光源视角渲染所有模型（角色+底板），生成 shadowbuffer =================
+    lookat(light, center, up);
+    // 平行光没有近大远小，直接把全局 Perspective 设为 4x4 单位矩阵：
+    Perspective = { {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}} };
+    viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4);
+    init_zbuffer(width, height); // 初始化全局 zbuffer
+
+    TGAImage dummy(width, height, TGAImage::RGB); // 用来获取光源视角下的zbuffer
+    for (Model* m : models) {
+        DepthShader depth_shader(*m);
+        for (int i = 0; i < m->nfaces(); i++) {
+            Triangle clip = { depth_shader.vertex(i, 0),
+                              depth_shader.vertex(i, 1),
+                              depth_shader.vertex(i, 2) };
+            rasterize(clip, depth_shader, dummy);
+        }
+    }
+    std::vector<double> shadowbuffer = zbuffer;
+    mat<4, 4> M_light = Viewport * Perspective * ModelView;
+
+    // ================= Pass 2：相机视角渲染所有模型（角色+底板），采样阴影与贴图 =================
+    lookat(eye, center, up);                              // 构建 ModelView 矩阵
+    perspective(norm(eye - center));                      // 构建 Perspective 矩阵
+    viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4); // 构建 Viewport 矩阵（完整容纳底板与角色）
+    init_zbuffer(width, height);
+    //构造tga(宽，高，指定颜色空间)
+    TGAImage image(width, height, TGAImage::RGB);
+
+    for (Model* m : models) {
+        PhongShader shader(light, *m, M_light, shadowbuffer);
+        for (int i = 0; i < m->nfaces(); i++) {
+            Triangle clip = { shader.vertex(i, 0),  // assemble the primitive
+                              shader.vertex(i, 1),
+                              shader.vertex(i, 2) };
+            rasterize(clip, shader, image);
+        }
+    }
+
+    // 将浮点 zbuffer 归一化转换为灰度图用于调试可视化
+    double min_z = std::numeric_limits<double>::infinity();//初始化为正无穷大
+    double max_z = -std::numeric_limits<double>::infinity();
+    for (double z : shadowbuffer) {
+        if (z == -std::numeric_limits<double>::infinity()) continue;
+        min_z = std::min(min_z, z);//取当前深度的最小值和最大值
+        max_z = std::max(max_z, z);
+    }
+    TGAImage Zbuffer(width, height, TGAImage::GRAYSCALE);
+    if (max_z > min_z) {
+        for (int x = 0; x < width; x++) {
+            for (int y = 0; y < height; y++) {
+                double z = shadowbuffer[x + y * width];
+                if (z == -std::numeric_limits<double>::infinity()) continue;
+                unsigned char val = static_cast<unsigned char>(255.0 * (z - min_z) / (max_z - min_z));//这里使用最新区间来归一化深度值
+                Zbuffer.set(x, y, TGAColor(val, 1));//这里重新更新了深度值
+            }
+        }
+    }
+
+    //tga默认原点在左上角，现需要指定为左下角，所以进行竖直翻转
+    image.flip_vertically();
+    Zbuffer.flip_vertically();
+    image.write_tga_file("output.tga");
+    Zbuffer.write_tga_file("Zbuffer.tga");
+    for (Model* m : models) {
+        delete m;
+    }
+    return 0;
+}
