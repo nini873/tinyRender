@@ -13,9 +13,9 @@ using namespace std;
 const TGAColor white = TGAColor(255, 255, 255, 255);
 const TGAColor red = TGAColor(255, 0, 0, 255);
 Model* model = NULL;
-//定义宽度高度
-const int width = 8000;
-const int height = 8000;
+//定义宽度高度（多方向AO需要循环采样64次，使用1000x1000兼顾高清与渲染速度）
+const int width = 1000;
+const int height = 1000;
 
 extern mat<4, 4> ModelView, Viewport, Perspective; /* 全局MVP与视口变换矩阵 */
 extern std::vector<double> zbuffer;
@@ -30,7 +30,7 @@ struct DepthShader:IShader
     }
 
     // 片元阶段：our_gl.cpp 的 rasterize 内部已经自动帮你写全局 zbuffer 了
-    virtual std::pair<bool, TGAColor> fragment(const Vec3f bar) const {
+    virtual std::pair<bool, TGAColor> fragment(const int x,const int y,const Vec3f bar) const {
         return { false, white };
     }
 };
@@ -46,9 +46,10 @@ struct  PhongShader:IShader
     mat<4, 4> ModelView_inv_t; /* 预计算ModelView的逆转置矩阵，避免逐像素重复求逆 */
     mat<4, 4> M_shadow;        /* 预计算：从当前相机观察空间 -> 光源屏幕与深度空间的变换矩阵 */
     const std::vector<double>& shadowbuffer; /* 第一趟生成的光源深度缓冲引用 */
+    const std::vector<double>& ao_buffer;
 
-    PhongShader(const Vec3f light, const Model& m, const mat<4, 4>& m_light, const std::vector<double>& sb)
-        : model(m), shadowbuffer(sb) {
+    PhongShader(const Vec3f light, const Model& m, const mat<4, 4>& m_light, const std::vector<double>& sb,const std::vector<double>& ao)
+        : model(m), shadowbuffer(sb),ao_buffer(ao) {
         l = normalized(ModelView * Vec4f(light.x, light.y, light.z, 0.f)); // 光线变换到观察空间
         ModelView_inv_t = ModelView.invert_transpose();
         M_shadow = m_light * ModelView.invert(); // 预计算好相机空间到光源屏幕空间的矩阵
@@ -61,10 +62,10 @@ struct  PhongShader:IShader
        tri[vert] = gl_Position.xyz(); // 保存观察空间下的三维顶点坐标，供fragment构建TBN使用
        return Perspective * gl_Position;
     }
-    virtual std::pair<bool, TGAColor> fragment(const Vec3f bar)const { 
+    virtual std::pair<bool, TGAColor> fragment(const int x,const int y,const Vec3f bar)const { 
         TGAColor gl_FragColor = { 255, 255, 255, 255 };//自定义纯白的颜色固定值
         //Vec3f n = normalized(cross((tri[1] - tri[0]), (tri[2] - tri[1])));//逐个计算三角形面片的法线
-        //当前的像素的相机视角三维坐标
+        //当前的像素在相机视角下的三维坐标
         Vec3f p_eye = tri[0] * bar.x + tri[1] * bar.y + tri[2] * bar.z;
         Vec4f sb_p = M_shadow * Vec4f(p_eye.x, p_eye.y, p_eye.z, 1.f);//将视角转换到光源空间下的位置
         sb_p = sb_p / sb_p.w;
@@ -108,13 +109,15 @@ struct  PhongShader:IShader
         Vec4f n = normalized( TBN*model.normal(uv));
         gl_FragColor = model.diff(uv);
         Vec4f r = normalized(n * (n * l) * 2.f - l);                 // 反射光线方向
-        double ambient = 0.4;//环境光反射率
+        double ambient = 0.6;//环境光反射率
         double diff = std::max(0.0, static_cast<double>(n * l));//漫反射反射率
-        double spec = pow(max(static_cast<double>(r.z),0.0), 65)*model.spec(uv);//高光是反射向量点乘视线方向
+        double spec = pow(max(static_cast<double>(r.z),0.0), 128)*model.spec(uv);//高光是反射向量点乘视线方向
         //一般规定v=(0.0.1)是视线方向   r*v=r.z;
         int sx = static_cast<int>(sb_p.x);
         int sy = static_cast<int>(sb_p.y);
         double shadow = 1.0;
+        //double ao = ao_buffer[sx + sy * width];这里的sx,sy是光源视角 我们要使用相机视角来查ao值
+        double ao = ao_buffer[x + y * width];
         if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
             if (shadowbuffer[sx + sy * width] > sb_p.z + 0.03) {
                 shadow = 0.1; // 处于阴影中，保留少量直射光或仅留环境光
@@ -122,13 +125,36 @@ struct  PhongShader:IShader
         }
         for (int channel : {0, 1, 2}) {
             gl_FragColor.raw[channel] = static_cast<unsigned char>(std::min(255.0,
-                gl_FragColor.raw[channel] * (ambient + 0.65 * diff * shadow) + 255.0 * spec
+                gl_FragColor.raw[channel] * (ambient*ao + 0.65 * diff * shadow) + 255.0 * spec*shadow
             ));
         }
         return { false, gl_FragColor };
     }
     
 };
+Vec3f rand_up_hemisphere() {//用来在上半球随机采一个方向向量作为光源方向
+    while (true) {
+        // 生成 [-1, 1] 之间的随机 x, y, z
+        float x = (std::rand() / (float)RAND_MAX) * 2.f - 1.f;
+        float y = (std::rand() / (float)RAND_MAX);// 直接只在 [0, 1] 采样，保证 y >= 0（上半球）
+        float z = (std::rand() / (float)RAND_MAX) * 2.f - 1.f;
+        float len2 = x * x + y * y + z * z;
+        // 拒绝掉球外的点，同时保证 x*x+z*z 不为 0（避免和 up(0,1,0) 完全重合导致 lookat 叉乘为 0）
+        if (len2 <= 1.f && (x * x + z * z) > 1e-4f) {
+            return normalized(Vec3f(x, y, z));
+        }
+    }
+}void render_depth_pass(const std::vector<Model*>& models, TGAImage& dummy) {//阴影题图采集函数
+    for (Model* m : models) {
+        DepthShader depth_shader(*m);
+        for (int i = 0; i < m->nfaces(); i++) {
+            Triangle clip = { depth_shader.vertex(i, 0),
+                              depth_shader.vertex(i, 1),
+                              depth_shader.vertex(i, 2) };
+            rasterize(clip, depth_shader, dummy);
+        }
+    }
+}
 int main(int argc, char** argv) {
     // 支持同时加载多个模型（角色模型 + 底板 floor.obj）
     std::vector<Model*> models;
@@ -146,7 +172,75 @@ int main(int argc, char** argv) {
     const Vec3f center(0.f, -0.2f, 0.f); // 相机注视点略微下移使角色与整块底板完整居中
     const Vec3f up(0, 1, 0);     // 相机上方向
     const Vec3f light(1, 1, 1);   // 光源位置（也是平行光方向）
+    //==============我们进行AO的原理是对阴影贴图的多次平均，算出被挡住的像素的概率情况，所以不需要进行光栅化====
+    
+    TGAImage dummy(width, height, TGAImage::RGB); // 供所有深度 Pass 共用的临时画布
 
+    // ================= [阶段 A]：先录 1 次真相机视角的基准深度 =================
+    lookat(eye, center, up);
+    perspective(norm(eye - center));
+    viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4);
+    init_zbuffer(width, height);
+
+    render_depth_pass(models, dummy);
+    //之后用当前相机拍下的每个像素对应的深度值 来获取之后每次阴影贴图
+    std::vector<double> cam_zbuffer = zbuffer; // 锁死相机每个像素的深度 
+    mat<4, 4> M_cam_inv = (Viewport * Perspective * ModelView).invert(); // 相机屏幕 -> 世界空间的逆矩阵
+
+    // ================= [阶段 B]：循环 N 个随机方向跑阴影贴图，累加求平均 AO =================
+    const int nrenders = 128; // 先用 32 或 64 测试
+    std::vector<double> ao_total(width * height, 0.0); // 累加每个相机像素“没被挡住”的次数
+    //最后除以渲染次数 没被挡住次数越多 这里越亮 值越大 最后作为光照系数就能正确模拟明暗
+
+    for (int iter = 0; iter < nrenders; iter++) {
+        // 1. 架设这一轮的随机平行光源（用 center + rand_dir 保证视线方向严格等于 rand_dir）
+        Vec3f rand_dir = rand_up_hemisphere();
+        lookat(center + rand_dir, center, up);
+        Perspective = { {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}} };
+        // 小技巧：随机光视口稍微缩到 1/2，保证底板四个角从任何斜角旋转都不会超出 [0, width) 边界
+        viewport(width / 4, height / 4, width / 2, height / 2);
+        init_zbuffer(width, height);
+
+        // 2. 跑一遍深度，此时全局 zbuffer 就是当前随机光源的 shadowbuffer
+        render_depth_pass(models, dummy);
+
+        // 3. 算出：相机屏幕像素 -> 当前随机光源屏幕像素 的一步跳转矩阵
+        mat<4, 4> M_cam_to_light = (Viewport * Perspective * ModelView) * M_cam_inv;
+
+        // 4. 遍历相机屏幕所有像素，检查当前随机方向的光能不能照到它
+#pragma omp parallel for
+        for (int x = 0; x < width; x++) {
+            for (int y = 0; y < height; y++) {
+                double cam_z = cam_zbuffer[x + y * width];//按照相机视角 得到当前像素的深度值
+                if (cam_z == -std::numeric_limits<double>::infinity()) continue; // 跳过相机视角下的背景部分的像素
+
+                Vec4f sb_p = M_cam_to_light * Vec4f(static_cast<float>(x), static_cast<float>(y), static_cast<float>(cam_z), 1.f);
+                sb_p = sb_p / sb_p.w;
+                int sx = static_cast<int>(sb_p.x);
+                int sy = static_cast<int>(sb_p.y);
+                if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+                    if (zbuffer[sx + sy * width] <= sb_p.z + 0.03) {//用当前光源射出射线的深度值和相机视角的射线深度进行比较
+                        ao_total[x + y * width] += 1.0;
+                    }
+                }
+            }
+        }
+    }
+    std::vector<double> ao_buffer(width * height, 1.0);
+
+    // 5. 对累加的可见次数除以采样总次数 nrenders 取平均，导出纯白模环境光遮蔽图 ao.tga
+    TGAImage ao_img(width, height, TGAImage::GRAYSCALE);
+    for (int x = 0; x < width; x++) {
+        for (int y = 0; y < height; y++) {
+            if (cam_zbuffer[x + y * width] == -std::numeric_limits<double>::infinity()) continue;
+            double ao = ao_total[x + y * width] / static_cast<double>(nrenders); // [0.0, 1.0] 平均可见度
+            ao_buffer[x + y * width] = ao;
+            unsigned char val = static_cast<unsigned char>(std::min(255.0, ao * 255.0));
+            ao_img.set(x, y, TGAColor(val, 1));
+        }
+    }
+    ao_img.flip_vertically();
+    ao_img.write_tga_file("ao.tga");
     // ================= Pass 1：光源视角渲染所有模型（角色+底板），生成 shadowbuffer =================
     lookat(light, center, up);
     // 平行光没有近大远小，直接把全局 Perspective 设为 4x4 单位矩阵：
@@ -154,7 +248,7 @@ int main(int argc, char** argv) {
     viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4);
     init_zbuffer(width, height); // 初始化全局 zbuffer
 
-    TGAImage dummy(width, height, TGAImage::RGB); // 用来获取光源视角下的zbuffer
+    //TGAImage dummy(width, height, TGAImage::RGB); // 用来获取光源视角下的zbuffer
     for (Model* m : models) {
         DepthShader depth_shader(*m);
         for (int i = 0; i < m->nfaces(); i++) {
@@ -176,7 +270,7 @@ int main(int argc, char** argv) {
     TGAImage image(width, height, TGAImage::RGB);
 
     for (Model* m : models) {
-        PhongShader shader(light, *m, M_light, shadowbuffer);
+        PhongShader shader(light, *m, M_light, shadowbuffer,ao_buffer);
         for (int i = 0; i < m->nfaces(); i++) {
             Triangle clip = { shader.vertex(i, 0),  // assemble the primitive
                               shader.vertex(i, 1),

@@ -45,7 +45,7 @@ void rasterize(const Triangle& clip, const IShader& shader, TGAImage& framebuffe
             // 透视校正重心坐标：消除大面积底板（floor）在透视投影下的纹理与阴影对角线扭曲
             Vec3f bc_clip(bc.x / clip[0].w, bc.y / clip[1].w, bc.z / clip[2].w);
             bc_clip = bc_clip * (1.f / (bc_clip.x + bc_clip.y + bc_clip.z));
-            auto [discard, color] = shader.fragment(bc_clip);//逐像素进行着色
+            auto [discard, color] = shader.fragment(x,y,bc_clip);//逐像素进行着色
             if (discard) continue;                                 // fragment shader can discard current fragment
             //zbuffer[x + y * framebuffer.width()] = z;                  // update the z-buffer
             //framebuffer.set(x, y, color);
