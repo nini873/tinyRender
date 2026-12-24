@@ -3,6 +3,7 @@
 #include <limits>
 #include <algorithm>
 #include <tuple>
+#include <string>
 #include "our_gl.h"
 #include "tgaimage.h"   //tga画图库
 #include "model.h"      //模型类，主要实现模型的读取
@@ -32,6 +33,40 @@ struct DepthShader:IShader
 
     // 片元阶段：our_gl.cpp 的 rasterize 内部已经自动帮你写全局 zbuffer 了
     virtual std::pair<bool, TGAColor> fragment(const int x,const int y,const Vec3f bar) const {
+        return { false, white };
+    }
+};
+
+/* 相机基准 G-Buffer 着色器：一次光栅化同步记录每个相机像素的世界坐标、世界法线以及是否为底板 */
+struct GBufferShader : IShader
+{
+    const Model& model;
+    bool is_floor_flag;
+    Vec3f world_tri[3];
+    Vec3f world_norm[3];
+    std::vector<Vec3f>& out_pos;
+    std::vector<Vec3f>& out_norm;
+    std::vector<unsigned char>& out_is_floor;
+
+    GBufferShader(const Model& m, bool is_floor,
+                  std::vector<Vec3f>& pos_buf,
+                  std::vector<Vec3f>& norm_buf,
+                  std::vector<unsigned char>& floor_buf)
+        : model(m), is_floor_flag(is_floor),
+          out_pos(pos_buf), out_norm(norm_buf), out_is_floor(floor_buf) {}
+
+    virtual Vec4f vertex(const int face, const int vert) {
+        Vec4f v = model.vert(face, vert);
+        world_tri[vert] = v.xyz();
+        world_norm[vert] = normalized(model.normal(face, vert).xyz());
+        return Perspective * ModelView * v;
+    }
+
+    virtual std::pair<bool, TGAColor> fragment(const int x, const int y, const Vec3f bar) const {
+        int idx = x + y * width;
+        out_pos[idx] = world_tri[0] * bar.x + world_tri[1] * bar.y + world_tri[2] * bar.z;
+        out_norm[idx] = normalized(world_norm[0] * bar.x + world_norm[1] * bar.y + world_norm[2] * bar.z);
+        out_is_floor[idx] = is_floor_flag ? 1 : 0;
         return { false, white };
     }
 };
@@ -221,17 +256,194 @@ void compute_ssao(const std::vector<double>& cam_zbuffer, std::vector<double>& a
         }
     }
 }
+/* 马利法则（Malley's Method）余弦重要性采样：在单位圆盘均匀撒点再投影到上半球，天然满足 p(w) = cos(theta)/pi
+   这样积分里的 cos(theta) 与概率密度刚好约分抵消，每盏天光恢复均等的 1 票权重，彻底消除地板单盏重影方差放大 */
+Vec3f rand_cosine_up_hemisphere() {
+    while (true) {
+        float x = (std::rand() / static_cast<float>(RAND_MAX)) * 2.f - 1.f;
+        float z = (std::rand() / static_cast<float>(RAND_MAX)) * 2.f - 1.f;
+        float r2 = x * x + z * z;
+        if (r2 <= 1.f && r2 > 1e-4f) {
+            float y = std::sqrt(1.f - r2);
+            return Vec3f(x, y, z); /* 已经是模长为 1 的单位向量 */
+        }
+    }
+}
+
+/* 在底板表面 (y = -1.0, x/z in [-1, 1]) 随机生成一个虚拟点光源 VPL，模拟底板向上的漫反射 */
+Vec3f rand_floor_vpl() {
+    while (true) {
+        float rx = (std::rand() / static_cast<float>(RAND_MAX)) * 1.9f - 0.95f;
+        float rz = (std::rand() / static_cast<float>(RAND_MAX)) * 1.9f - 0.95f;
+        /* 避开正中心奇点，防止与 up(0,1,0) 共线 */
+        if (rx * rx + rz * rz > 1e-3f) {
+            return Vec3f(rx, -0.99f, rz); /* 紧贴底板上表面 */
+        }
+    }
+}
+
+/* 底板 VPL 专用阴影深度渲染：只光栅化角色模型（跳过底板），并过滤点光源背后的近裁面三角形 */
+void render_vpl_depth_pass(const std::vector<Model*>& models, const std::vector<bool>& model_is_floor, TGAImage& dummy) {
+    for (size_t m_idx = 0; m_idx < models.size(); m_idx++) {
+        if (model_is_floor[m_idx]) continue; /* 底板自身就是反光面，不参与阻挡底板发出的 VPL */
+        DepthShader depth_shader(*models[m_idx]);
+        for (int i = 0; i < models[m_idx]->nfaces(); i++) {
+            Triangle clip = { depth_shader.vertex(i, 0),
+                              depth_shader.vertex(i, 1),
+                              depth_shader.vertex(i, 2) };
+            if (clip[0].w <= 0.1f || clip[1].w <= 0.1f || clip[2].w <= 0.1f) continue;
+            rasterize(clip, depth_shader, dummy);
+        }
+    }
+}
+
+/* 上半球天光（法线背面弃权） + 底板表面随机 VPL 点光源反光（不统计对底板自身的光） */
+void compute_sky_vpl_ao(const std::vector<Model*>& models,
+                        const std::vector<bool>& model_is_floor,
+                        const std::vector<double>& cam_zbuffer,
+                        const std::vector<Vec3f>& cam_world_pos,
+                        const std::vector<Vec3f>& cam_world_norm,
+                        const std::vector<unsigned char>& cam_is_floor,
+                        const Vec3f center,
+                        const Vec3f up,
+                        TGAImage& dummy,
+                        std::vector<double>& ao_buffer,
+                        TGAImage& ao_img) {
+    const int n_sky = 128;                 /* 128 盏余弦重要性采样上半球天光（单盏仅占 1/128 < 2/255 灰阶） */
+    const int n_vpl = 32;                  /* 底板表面随机 VPL 点光源采样次数 */
+    const double floor_reflectivity = 0.45;/* 底板假设漫反射率（控制地面反光强度） */
+
+    std::vector<double> ao_num(width * height, 0.0); /* 有效受光累加分子 */
+    std::vector<double> ao_den(width * height, 0.0); /* 法线正面半球有效权重分母 */
+
+    std::srand(42);
+
+    /* ---------- 1. 上半球余弦重要性采样天光：每盏有效灯均等 1 票，法线背面光源直接弃权 ---------- */
+    for (int iter = 0; iter < n_sky; iter++) {
+        Vec3f sky_dir = rand_cosine_up_hemisphere();
+        lookat(center + sky_dir, center, up);
+        Perspective = { {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}} };
+        viewport(width / 4, height / 4, width / 2, height / 2);
+        init_zbuffer(width, height);
+
+        render_depth_pass(models, dummy);
+        mat<4, 4> M_sky = Viewport * Perspective * ModelView;
+
+#pragma omp parallel for
+        for (int x = 0; x < width; x++) {
+            for (int y = 0; y < height; y++) {
+                int idx = x + y * width;
+                if (cam_zbuffer[idx] == -std::numeric_limits<double>::infinity()) continue;
+
+                float ndotl = cam_world_norm[idx] * sky_dir;
+                if (ndotl <= 0.05f) continue; /* 光源在像素法线背面：弃权（不加分子也不加分母） */
+
+                /* 余弦重要性采样下，cos 权重已融入抽签概率中，每盏有效天光拥有严格均等的 1.0 权重 */
+                ao_den[idx] += 1.0;
+
+                /* 沿光线方向做微小三维偏移防自阴影噪点，再投影到天光阴影贴图 */
+                Vec3f p_biased = cam_world_pos[idx] + sky_dir * 0.025f;
+                Vec4f sb_p = M_sky * Vec4f(p_biased.x, p_biased.y, p_biased.z, 1.f);
+                sb_p = sb_p / sb_p.w;
+                int sx = static_cast<int>(sb_p.x);
+                int sy = static_cast<int>(sb_p.y);
+                if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+                    if (zbuffer[sx + sy * width] <= sb_p.z + 0.01) {
+                        ao_num[idx] += 1.0;
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---------- 2. 底板表面随机 VPL 点光源：模拟地面漫反射，不对底板像素计分 ---------- */
+    const Vec3f vpl_target(0.f, 0.05f, 0.f);
+    const double sample_scale = static_cast<double>(n_sky) / static_cast<double>(n_vpl);
+    for (int iter = 0; iter < n_vpl; iter++) {
+        Vec3f vpl_pos = rand_floor_vpl();
+        lookat(vpl_pos, vpl_target, up);
+        double f_vpl = norm(vpl_pos - vpl_target);
+        const double fov_scale = 0.45; /* 广角透视投影，覆盖近距离全身模型 */
+        Perspective = { {{fov_scale, 0, 0, 0},
+                         {0, fov_scale, 0, 0},
+                         {0, 0, 1, 0},
+                         {0, 0, -1.0 / f_vpl, 1}} };
+        viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4);
+        init_zbuffer(width, height);
+
+        render_vpl_depth_pass(models, model_is_floor, dummy);
+        mat<4, 4> M_vpl = Viewport * Perspective * ModelView;
+
+#pragma omp parallel for
+        for (int x = 0; x < width; x++) {
+            for (int y = 0; y < height; y++) {
+                int idx = x + y * width;
+                if (cam_zbuffer[idx] == -std::numeric_limits<double>::infinity()) continue;
+                if (cam_is_floor[idx]) continue; /* 底板表面光源不统计对底板自身的光 */
+
+                Vec3f P = cam_world_pos[idx];
+                Vec3f to_vpl = vpl_pos - P;
+                float dist = norm(to_vpl);
+                if (dist < 1e-3f) continue;
+
+                Vec3f L_vpl = to_vpl * (1.f / dist); /* 从角色像素指向底板 VPL 的方向 */
+                float cos_emit = -L_vpl.y;           /* 底板法线 (0,1,0) 向上发射的余弦权重 */
+                if (cos_emit <= 0.02f) continue;
+
+                float ndotl = cam_world_norm[idx] * L_vpl;
+                if (ndotl <= 0.f) continue;          /* 背对这盏底板 VPL 的表面同样弃权 */
+
+                double w = sample_scale * static_cast<double>(ndotl) * static_cast<double>(cos_emit);
+                ao_den[idx] += w;
+
+                Vec3f p_biased = P + L_vpl * 0.035f;
+                Vec4f sb_p = M_vpl * Vec4f(p_biased.x, p_biased.y, p_biased.z, 1.f);
+                if (sb_p.w <= 0.1f) continue;
+                sb_p = sb_p / sb_p.w;
+                int sx = static_cast<int>(sb_p.x);
+                int sy = static_cast<int>(sb_p.y);
+                if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+                    if (zbuffer[sx + sy * width] <= sb_p.z + 0.008) {
+                        /* 距离底板越近的部位（脚踝、小腿、尾巴下侧）收到的地面反光越明显 */
+                        double atten = std::min(1.4, 1.0 / (0.4 + 0.35 * static_cast<double>(dist * dist)));
+                        ao_num[idx] += w * (floor_reflectivity * atten);
+                    }
+                }
+            }
+        }
+    }
+
+    /* ---------- 3. 归一化导出 ao_buffer 与 ao.tga ---------- */
+#pragma omp parallel for
+    for (int x = 0; x < width; x++) {
+        for (int y = 0; y < height; y++) {
+            int idx = x + y * width;
+            if (cam_zbuffer[idx] == -std::numeric_limits<double>::infinity()) continue;
+
+            double min_den = cam_is_floor[idx] ? 1e-6 : (0.35 * static_cast<double>(n_sky));
+            double ao = std::min(1.0, ao_num[idx] / std::max(ao_den[idx], min_den));
+            ao_buffer[idx] = ao;
+            unsigned char val = static_cast<unsigned char>(std::min(255.0, ao * 255.0));
+            ao_img.set(x, y, TGAColor(val, 1));
+        }
+    }
+}
+
 int main(int argc, char** argv) {
-    // 支持同时加载多个模型（角色模型 + 底板 floor.obj）
+    // 支持同时加载多个模型（角色模型 + 底板 floor.obj），并标记底板模型
     std::vector<Model*> models;
+    std::vector<bool> model_is_floor;
     if (argc >= 2) {
         for (int m = 1; m < argc; m++) {
             models.push_back(new Model(argv[m]));
+            model_is_floor.push_back(std::string(argv[m]).find("floor") != std::string::npos);
         }
     }
     else {
         models.push_back(new Model("obj/diablo3_pose.obj"));
+        model_is_floor.push_back(false);
         models.push_back(new Model("obj/floor.obj"));
+        model_is_floor.push_back(true);
     }
 
     const Vec3f eye(-1.1f, 0.9f, 2.7f); // 稍微抬高并拉远相机，完整拍到整块底板与投射阴影
@@ -242,16 +454,25 @@ int main(int argc, char** argv) {
     
     TGAImage dummy(width, height, TGAImage::RGB); // 供所有深度 Pass 共用的临时画布
 
-    // ================= [阶段 A]：先录 1 次真相机视角的基准深度 =================
+    // ================= [阶段 A]：先录 1 次真相机视角的基准深度与 G-Buffer（世界坐标、法线、底板标记） =================
     lookat(eye, center, up);
     perspective(norm(eye - center));
     viewport(width / 8, height / 8, width * 3 / 4, height * 3 / 4);
     init_zbuffer(width, height);
 
-    render_depth_pass(models, dummy);
-    //之后用当前相机拍下的每个像素对应的深度值 来获取之后每次阴影贴图
-    std::vector<double> cam_zbuffer = zbuffer; // 锁死相机每个像素的深度 
-    mat<4, 4> M_cam_inv = (Viewport * Perspective * ModelView).invert(); // 相机屏幕 -> 世界空间的逆矩阵
+    std::vector<Vec3f> cam_world_pos(width * height, Vec3f(0.f, 0.f, 0.f));
+    std::vector<Vec3f> cam_world_norm(width * height, Vec3f(0.f, 1.f, 0.f));
+    std::vector<unsigned char> cam_is_floor(width * height, 0);
+    for (size_t m_idx = 0; m_idx < models.size(); m_idx++) {
+        GBufferShader gbuf_shader(*models[m_idx], model_is_floor[m_idx], cam_world_pos, cam_world_norm, cam_is_floor);
+        for (int i = 0; i < models[m_idx]->nfaces(); i++) {
+            Triangle clip = { gbuf_shader.vertex(i, 0),
+                              gbuf_shader.vertex(i, 1),
+                              gbuf_shader.vertex(i, 2) };
+            rasterize(clip, gbuf_shader, dummy);
+        }
+    }
+    std::vector<double> cam_zbuffer = zbuffer; // 锁死相机每个像素的深度
 
 //传统ao的多个随机光源的阴影贴图 然后对所有随机情况做平均，算出平均ao值
 //    // ================= [阶段 B]：循环 N 个随机方向跑阴影贴图，累加求平均 AO =================
@@ -305,7 +526,8 @@ int main(int argc, char** argv) {
     //        ao_img.set(x, y, TGAColor(val, 1));
     //    }
     //}
-    compute_ssao(cam_zbuffer,ao_buffer,ao_img);
+    /* compute_ssao(cam_zbuffer, ao_buffer, ao_img); */
+    compute_sky_vpl_ao(models, model_is_floor, cam_zbuffer, cam_world_pos, cam_world_norm, cam_is_floor, center, up, dummy, ao_buffer, ao_img);
     ao_img.flip_vertically();
     ao_img.write_tga_file("ao.tga");
     // ================= Pass 1：光源视角渲染所有模型（角色+底板），生成 shadowbuffer =================
