@@ -19,6 +19,7 @@ const int height = 1000;
 
 extern mat<4, 4> ModelView, Viewport, Perspective; /* 全局MVP与视口变换矩阵 */
 extern std::vector<double> zbuffer;
+
 struct DepthShader:IShader
 {
     const Model& model;
@@ -155,6 +156,71 @@ Vec3f rand_up_hemisphere() {//用来在上半球随机采一个方向向量作�
         }
     }
 }
+//ssao的实现思路是 对每个像素从多个方向出发 采集这个方向向前走被周围遮蔽的角度情况 
+//然后对所有方向的遮蔽情况做归一化平均 用来作为这个像素点的ao值
+//需要注意的点是
+/* 辅助函数：从屏幕像素 (x, y) 出发，沿着二维单位方向 dir 往外走，找这一侧带符号的“最大仰角”（允许负仰角以抵消斜面倾角） */
+double max_elevation_angle(const std::vector<double>& zbuf, int x, int y, Vec2f dir, bool& found) {
+    double z0 = zbuf[x + y * width]; /* 当前像素自己的深度海拔 */
+    double max_angle = -M_PI / 2.0;  /* 初始设为 -90°，允许记录下坡方向的负仰角 */
+    found = false;
+
+    /* 往外探测 30 个像素半径（步长每次走 1 像素） */
+    for (float t = 1.f; t < 30.f; t += 1.f) {
+        int nx = static_cast<int>(std::lround(x + dir.x * t));
+        int ny = static_cast<int>(std::lround(y + dir.y * t));
+        /* 越界保护 */
+        if (nx < 0 || nx >= width || ny < 0 || ny >= height) break;
+        if (nx == x && ny == y) continue;
+
+        double zn = zbuf[nx + ny * width];
+        if (zn == -std::numeric_limits<double>::infinity()) continue; /* 跳过处于背景的像素 */
+
+        double dz = zn - z0; /* 邻居与当前像素的深度差（上坡 > 0，下坡 < 0） */
+        /* 防黑边光晕 Halo：如果深度断层超过 0.15（前景手臂与远处背景/地板之间），不是同一局部表面，跳过 */
+        if (std::abs(dz) > 0.15) continue;
+
+        /* 用精确像素欧氏距离计算带符号仰角（弧度 -pi/2 ~ +pi/2）并更新最大仰角 */
+        double dist = std::hypot(static_cast<double>(nx - x), static_cast<double>(ny - y));
+        double angle = std::atan2(dz * width * 0.375, dist);
+        max_angle = std::max(max_angle, angle);
+        found = true;
+    }
+    return found ? max_angle : 0.0;
+}
+
+/* 主函数：纯靠一张 cam_zbuffer，按 4 对正反方向（180° 切面）抵消斜面倾角，直接算出 ao_buffer 和 ao.tga */
+void compute_ssao(const std::vector<double>& cam_zbuffer, std::vector<double>& ao_buffer, TGAImage& ao_img) {
+#pragma omp parallel for
+    for (int x = 0; x < width; x++) {
+        for (int y = 0; y < height; y++) {
+            if (cam_zbuffer[x + y * width] == -std::numeric_limits<double>::infinity()) continue;
+
+            double total = 0.0;
+            /* 遍历半圈 4 个基准方向（0°, 45°, 90°, 135°），每次同时测 +dir 和 -dir 组成一个 180° 切面 */
+            for (double a = 0; a < M_PI - 1e-4; a += M_PI / 4) {
+                Vec2f dir(static_cast<float>(std::cos(a)), static_cast<float>(std::sin(a)));
+                bool found1 = false, found2 = false;
+                double a1 = max_elevation_angle(cam_zbuffer, x, y, dir, found1);
+                double a2 = max_elevation_angle(cam_zbuffer, x, y, dir * -1.f, found2);
+
+                /* 平坦斜面与光滑凸面上 a1 + a2 <= 0（倾角正负抵消）；只有两边往里夹的凹缝/接触角 a1 + a2 > 0 */
+                double occ = 0.0;
+                if (found1 && found2) {
+                    occ = std::min(M_PI, std::max(0.0, (a1 + a2) - 0.08));
+                }
+                total += M_PI - occ; /* 每个切面满天空为 180° (M_PI)，减去实际凹陷遮挡角 */
+            }
+
+            /* 算出 4 个 180° 切面的平均可见比例 ao（范围 0.0 ~ 1.0） */
+            double ao = total / (M_PI * 4.0);
+            ao = std::pow(ao, 2.0);
+            ao_buffer[x + y * width] = ao;
+            unsigned char val = static_cast<unsigned char>(std::min(255.0, ao * 255.0));
+            ao_img.set(x, y, TGAColor(val, 1));
+        }
+    }
+}
 int main(int argc, char** argv) {
     // 支持同时加载多个模型（角色模型 + 底板 floor.obj）
     std::vector<Model*> models;
@@ -187,58 +253,59 @@ int main(int argc, char** argv) {
     std::vector<double> cam_zbuffer = zbuffer; // 锁死相机每个像素的深度 
     mat<4, 4> M_cam_inv = (Viewport * Perspective * ModelView).invert(); // 相机屏幕 -> 世界空间的逆矩阵
 
-    // ================= [阶段 B]：循环 N 个随机方向跑阴影贴图，累加求平均 AO =================
-    const int nrenders = 128; // 先用 32 或 64 测试
-    std::vector<double> ao_total(width * height, 0.0); // 累加每个相机像素“没被挡住”的次数
-    //最后除以渲染次数 没被挡住次数越多 这里越亮 值越大 最后作为光照系数就能正确模拟明暗
-
-    for (int iter = 0; iter < nrenders; iter++) {
-        // 1. 架设这一轮的随机平行光源（用 center + rand_dir 保证视线方向严格等于 rand_dir）
-        Vec3f rand_dir = rand_up_hemisphere();
-        lookat(center + rand_dir, center, up);
-        Perspective = { {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}} };
-        // 小技巧：随机光视口稍微缩到 1/2，保证底板四个角从任何斜角旋转都不会超出 [0, width) 边界
-        viewport(width / 4, height / 4, width / 2, height / 2);
-        init_zbuffer(width, height);
-
-        // 2. 跑一遍深度，此时全局 zbuffer 就是当前随机光源的 shadowbuffer
-        render_depth_pass(models, dummy);
-
-        // 3. 算出：相机屏幕像素 -> 当前随机光源屏幕像素 的一步跳转矩阵
-        mat<4, 4> M_cam_to_light = (Viewport * Perspective * ModelView) * M_cam_inv;
-
-        // 4. 遍历相机屏幕所有像素，检查当前随机方向的光能不能照到它
-#pragma omp parallel for
-        for (int x = 0; x < width; x++) {
-            for (int y = 0; y < height; y++) {
-                double cam_z = cam_zbuffer[x + y * width];//按照相机视角 得到当前像素的深度值
-                if (cam_z == -std::numeric_limits<double>::infinity()) continue; // 跳过相机视角下的背景部分的像素
-
-                Vec4f sb_p = M_cam_to_light * Vec4f(static_cast<float>(x), static_cast<float>(y), static_cast<float>(cam_z), 1.f);
-                sb_p = sb_p / sb_p.w;
-                int sx = static_cast<int>(sb_p.x);
-                int sy = static_cast<int>(sb_p.y);
-                if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
-                    if (zbuffer[sx + sy * width] <= sb_p.z + 0.03) {//用当前光源射出射线的深度值和相机视角的射线深度进行比较
-                        ao_total[x + y * width] += 1.0;
-                    }
-                }
-            }
-        }
-    }
+//传统ao的多个随机光源的阴影贴图 然后对所有随机情况做平均，算出平均ao值
+//    // ================= [阶段 B]：循环 N 个随机方向跑阴影贴图，累加求平均 AO =================
+//    const int nrenders = 128; // 先用 32 或 64 测试
+//    std::vector<double> ao_total(width * height, 0.0); // 累加每个相机像素“没被挡住”的次数
+//    //最后除以渲染次数 没被挡住次数越多 这里越亮 值越大 最后作为光照系数就能正确模拟明暗
+//
+//    for (int iter = 0; iter < nrenders; iter++) {
+//        // 1. 架设这一轮的随机平行光源（用 center + rand_dir 保证视线方向严格等于 rand_dir）
+//        Vec3f rand_dir = rand_up_hemisphere();
+//        lookat(center + rand_dir, center, up);
+//        Perspective = { {{1,0,0,0}, {0,1,0,0}, {0,0,1,0}, {0,0,0,1}} };
+//        // 小技巧：随机光视口稍微缩到 1/2，保证底板四个角从任何斜角旋转都不会超出 [0, width) 边界
+//        viewport(width / 4, height / 4, width / 2, height / 2);
+//        init_zbuffer(width, height);
+//
+//        // 2. 跑一遍深度，此时全局 zbuffer 就是当前随机光源的 shadowbuffer
+//        render_depth_pass(models, dummy);
+//
+//        // 3. 算出：相机屏幕像素 -> 当前随机光源屏幕像素 的一步跳转矩阵
+//        mat<4, 4> M_cam_to_light = (Viewport * Perspective * ModelView) * M_cam_inv;
+//
+//        // 4. 遍历相机屏幕所有像素，检查当前随机方向的光能不能照到它
+//#pragma omp parallel for
+//        for (int x = 0; x < width; x++) {
+//            for (int y = 0; y < height; y++) {
+//                double cam_z = cam_zbuffer[x + y * width];//按照相机视角 得到当前像素的深度值
+//                if (cam_z == -std::numeric_limits<double>::infinity()) continue; // 跳过相机视角下的背景部分的像素
+//
+//                Vec4f sb_p = M_cam_to_light * Vec4f(static_cast<float>(x), static_cast<float>(y), static_cast<float>(cam_z), 1.f);
+//                sb_p = sb_p / sb_p.w;
+//                int sx = static_cast<int>(sb_p.x);
+//                int sy = static_cast<int>(sb_p.y);
+//                if (sx >= 0 && sx < width && sy >= 0 && sy < height) {
+//                    if (zbuffer[sx + sy * width] <= sb_p.z + 0.03) {//用当前光源射出射线的深度值和相机视角的射线深度进行比较
+//                        ao_total[x + y * width] += 1.0;
+//                    }
+//                }
+//            }
+//        }
+//    }
     std::vector<double> ao_buffer(width * height, 1.0);
-
     // 5. 对累加的可见次数除以采样总次数 nrenders 取平均，导出纯白模环境光遮蔽图 ao.tga
     TGAImage ao_img(width, height, TGAImage::GRAYSCALE);
-    for (int x = 0; x < width; x++) {
-        for (int y = 0; y < height; y++) {
-            if (cam_zbuffer[x + y * width] == -std::numeric_limits<double>::infinity()) continue;
-            double ao = ao_total[x + y * width] / static_cast<double>(nrenders); // [0.0, 1.0] 平均可见度
-            ao_buffer[x + y * width] = ao;
-            unsigned char val = static_cast<unsigned char>(std::min(255.0, ao * 255.0));
-            ao_img.set(x, y, TGAColor(val, 1));
-        }
-    }
+    //for (int x = 0; x < width; x++) {
+    //    for (int y = 0; y < height; y++) {
+    //        if (cam_zbuffer[x + y * width] == -std::numeric_limits<double>::infinity()) continue;
+    //        double ao = ao_total[x + y * width] / static_cast<double>(nrenders); // [0.0, 1.0] 平均可见度
+    //        ao_buffer[x + y * width] = ao;
+    //        unsigned char val = static_cast<unsigned char>(std::min(255.0, ao * 255.0));
+    //        ao_img.set(x, y, TGAColor(val, 1));
+    //    }
+    //}
+    compute_ssao(cam_zbuffer,ao_buffer,ao_img);
     ao_img.flip_vertically();
     ao_img.write_tga_file("ao.tga");
     // ================= Pass 1：光源视角渲染所有模型（角色+底板），生成 shadowbuffer =================
